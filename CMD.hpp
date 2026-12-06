@@ -8,16 +8,26 @@ depends: []
 /* clang-format on */
 
 #include <array>
+#include <atomic>
 #include <cmath>
 
 #include "event.hpp"
 #include "libxr_def.hpp"
 #include "message.hpp"
+#include "mutex.hpp"
 
 /**
  * @brief 控制命令中枢：汇总遥控器与上位机输入，发布底盘、云台、发射命令。
  *        Control command hub that merges remote-controller and host inputs and publishes
  *        chassis, gimbal and launcher commands.
+ *
+ * @note 线程与回调契约：FeedRC() 与 FeedAI() 持有同一互斥锁 mutex_ 串行执行状态更新、
+ *       三路 Topic 发布及 CMD_EVENT_START_CTRL / CMD_EVENT_LOST_CTRL 同步事件派发；
+ *       订阅这些事件或同步订阅命令 Topic 的回调禁止直接/间接同步重入 FeedRC()/FeedAI()
+ *       （也禁止阻塞等待依赖 Feed 的任务），且回调内部加锁须保持“输入桥接锁 ->
+ * CMD::mutex_
+ *       -> 业务模块锁”单向序，执行耗时应有界。SetCtrlMode() 仅写入原子模式变量，可安全
+ *       在事件回调或外部线程调用。
  */
 class CMD
 {
@@ -50,8 +60,22 @@ class CMD
    */
   enum class Mode : uint8_t
   {
-    CMD_OP_CTRL,   ///< 操作手控制 Operator control
+    CMD_OP_CTRL,    ///< 操作手控制 Operator control
     CMD_AUTO_CTRL,  ///< 自动控制 Automatic control
+  };
+
+  /**
+   * @brief 遥控发射指令来源覆盖模式。
+   *        Launcher fire-source override mode selected by the RC thumbwheel.
+   */
+  enum class FireMode : uint8_t
+  {
+    FOLLOW_CTRL = 0,   ///< 沿用控制模式规则（OP 听遥控，AUTO 听 AI&&RC）
+                       ///< Follow control mode (OP uses RC, AUTO requires AI&&RC)
+    FORCE_MANUAL = 1,  ///< 拨轮强制手动开火（无视 OP/AUTO 与上位机）
+                       ///< Forced manual fire regardless of OP/AUTO or host fire_notify
+    FOLLOW_AI = 2,     ///< 拨轮授权听从上位机开火（无视 OP/AUTO）
+                       ///< Follow host AI fire_notify regardless of OP/AUTO
   };
 
   /**
@@ -100,7 +124,9 @@ class CMD
    */
   typedef struct
   {
-    bool isfire;  ///< 是否开火 Whether to fire
+    bool isfire = false;  ///< 是否开火 Whether to fire
+    FireMode fire_mode =
+        FireMode::FOLLOW_CTRL;  ///< 当前生效的发射来源模式 Effective fire mode
   } LauncherCMD;
 
   /**
@@ -109,12 +135,13 @@ class CMD
    */
   typedef struct
   {
-    GimbalCMD gimbal;      ///< 云台命令 Gimbal command
-    ChassisCMD chassis;    ///< 底盘命令 Chassis command
-    LauncherCMD launcher;  ///< 发射命令 Launcher command
-    bool chassis_online;  ///< 底盘命令有效 Chassis command valid (online)
-    bool gimbal_online;   ///< 云台命令有效 Gimbal command valid (online)
+    GimbalCMD gimbal;           ///< 云台命令 Gimbal command
+    ChassisCMD chassis;         ///< 底盘命令 Chassis command
+    LauncherCMD launcher;       ///< 发射命令 Launcher command
+    bool chassis_online;        ///< 底盘命令有效 Chassis command valid (online)
+    bool gimbal_online;         ///< 云台命令有效 Gimbal command valid (online)
     ControlSource ctrl_source;  ///< 控制源 Control source
+    FireMode fire_mode = FireMode::FOLLOW_CTRL;  ///< 发射控制来源覆盖 Override fire mode
   } Data;
 
   /**
@@ -134,7 +161,7 @@ class CMD
    * @return 当前控制模式。
    *         Current control mode.
    */
-  Mode GetCtrlMode() { return this->mode_; }
+  Mode GetCtrlMode() const { return this->mode_.load(std::memory_order_acquire); }
 
   /**
    * @brief 获取 AI 数据的云台在线状态。
@@ -143,9 +170,9 @@ class CMD
    * @return AI 数据的 gimbal_online。
    *         The gimbal_online of the AI data.
    */
-  bool GetAIGimbalStatus()
+  bool GetAIGimbalStatus() const
   {
-    return this->data_[static_cast<size_t>(ControlSource::CTRL_SOURCE_AI)].gimbal_online;
+    return this->ai_gimbal_online_.load(std::memory_order_acquire);
   }
 
   /**
@@ -165,7 +192,7 @@ class CMD
    * @return 遥控器是否在线。
    *         Whether the remote controller is online.
    */
-  bool Online() { return this->online_; }
+  bool Online() const { return this->online_.load(std::memory_order_acquire); }
 
   /**
    * @brief 以 DR16 输入源写入遥控器数据，并发布命令。
@@ -198,6 +225,7 @@ class CMD
       return;
     }
 
+    LibXR::Mutex::LockGuard lock(this->mutex_);
     this->rc_input_data_[source_index] = rc_data;
     this->rc_input_seq_[source_index] = ++this->rc_update_seq_;
 
@@ -218,7 +246,9 @@ class CMD
    */
   void FeedAI(const Data& ai_data)
   {
+    LibXR::Mutex::LockGuard lock(this->mutex_);
     this->data_[static_cast<size_t>(ControlSource::CTRL_SOURCE_AI)] = ai_data;
+    this->ai_gimbal_online_.store(ai_data.gimbal_online, std::memory_order_release);
     this->ProcessAndPublish();
   }
 
@@ -268,7 +298,7 @@ class CMD
    * @param mode 控制模式。
    *             Control mode.
    */
-  void SetCtrlMode(Mode mode) { this->mode_ = mode; }
+  void SetCtrlMode(Mode mode) { this->mode_.store(mode, std::memory_order_release); }
 
   /**
    * @brief 处理控制模式事件，把事件 ID 作为控制模式。
@@ -295,22 +325,28 @@ class CMD
   }
 
  private:
-  bool online_ = false;     ///< 遥控器在线状态 Remote-controller online state
-  Mode mode_;               ///< 当前控制模式 Current control mode
+  std::atomic<bool> online_{false};  ///< 遥控器在线状态 Remote-controller online state
+  std::atomic<Mode> mode_;           ///< 当前控制模式 Current control mode
+  std::atomic<bool> ai_gimbal_online_{false};  ///< AI 云台在线缓存 AI gimbal online
+  LibXR::Mutex mutex_;      ///< 并发输入/发布互斥锁 Serialization mutex
   LibXR::Event cmd_event_;  ///< CMD 事件 CMD event
   std::array<Data, static_cast<size_t>(ControlSource::CTRL_SOURCE_NUM)>
       data_{};  ///< 各控制源的数据 Data of each control source
   std::array<Data, static_cast<size_t>(RCInputSource::RC_INPUT_NUM)>
-      rc_input_data_{};  ///< 各遥控输入源的数据 Data of each remote-controller input source
+      rc_input_data_{};  ///< 各遥控输入源的数据 Data of each remote-controller input
+                         ///< source
   std::array<uint32_t, static_cast<size_t>(RCInputSource::RC_INPUT_NUM)>
-      rc_input_seq_{};  ///< 各遥控输入源的数据序号 Sequence number of each RC input source
-  LibXR::Topic chassis_data_tp_;  ///< 底盘命令 Topic Chassis command Topic
-  LibXR::Topic gimbal_data_tp_;  ///< 云台命令 Topic Gimbal command Topic
-  LibXR::Topic fire_data_tp_;  ///< 发射命令 Topic Launcher command Topic
+      rc_input_seq_{};  ///< 各遥控输入源的数据序号 Sequence number of each RC input
+                        ///< source
+  LibXR::Topic chassis_data_tp_;     ///< 底盘命令 Topic Chassis command Topic
+  LibXR::Topic gimbal_data_tp_;      ///< 云台命令 Topic Gimbal command Topic
+  LibXR::Topic fire_data_tp_;        ///< 发射命令 Topic Launcher command Topic
   LibXR::Topic host_euler_data_tp_;  ///< 上位机欧拉角 Topic Host Euler angle Topic
   RCInputSource active_rc_input_ =
-      RCInputSource::RC_INPUT_DR16;  ///< 当前活动遥控输入源 Active remote-controller input source
-  uint32_t rc_update_seq_ = 0;  ///< 遥控输入数据更新序号 Remote-controller update sequence number
+      RCInputSource::RC_INPUT_DR16;  ///< 当前活动遥控输入源 Active remote-controller
+                                     ///< input source
+  uint32_t rc_update_seq_ =
+      0;  ///< 遥控输入数据更新序号 Remote-controller update sequence number
 
   static bool IsRCInputOnline(const Data& rc_data) { return rc_data.chassis_online; }
 
@@ -324,7 +360,8 @@ class CMD
            std::fabs(rc_data.gimbal.yaw) > RC_ACTIVITY_EPS ||
            std::fabs(rc_data.gimbal.pit) > RC_ACTIVITY_EPS ||
            std::fabs(rc_data.gimbal.rol) > RC_ACTIVITY_EPS ||
-           (rc_data.chassis.self_define != ChasStat::NONE) || rc_data.launcher.isfire;
+           (rc_data.chassis.self_define != ChasStat::NONE) || rc_data.launcher.isfire ||
+           (rc_data.fire_mode != FireMode::FOLLOW_CTRL);
   }
 
   static Data MakeOfflineRCData()
@@ -387,20 +424,46 @@ class CMD
 
     this->data_[static_cast<size_t>(ControlSource::CTRL_SOURCE_RC)] = rc_data;
 
-    if (!rc_data.chassis_online && this->online_)
+    bool is_online = this->online_.load(std::memory_order_relaxed);
+    bool trigger_lost = false;
+    bool trigger_start = false;
+    if (!rc_data.chassis_online && is_online)
     {
-      this->cmd_event_.Active(CMD_EVENT_LOST_CTRL);
-      this->online_ = false;
+      is_online = false;
+      this->online_.store(false, std::memory_order_release);
+      trigger_lost = true;
     }
-    else if (rc_data.chassis_online && !this->online_)
+    else if (rc_data.chassis_online && !is_online)
     {
-      this->cmd_event_.Active(CMD_EVENT_START_CTRL);
-      this->online_ = true;
+      is_online = true;
+      this->online_.store(true, std::memory_order_release);
+      trigger_start = true;
     }
 
-    if (this->mode_ == Mode::CMD_OP_CTRL)
+    auto resolve_launcher = [&](bool auto_ctrl) -> LauncherCMD
+    {
+      switch (rc_data.fire_mode)
+      {
+        case FireMode::FORCE_MANUAL:
+          return LauncherCMD{true, FireMode::FORCE_MANUAL};
+        case FireMode::FOLLOW_AI:
+          return LauncherCMD{is_online && ai_data.launcher.isfire, FireMode::FOLLOW_AI};
+        case FireMode::FOLLOW_CTRL:
+        default:
+          if (auto_ctrl)
+          {
+            return LauncherCMD{ai_data.launcher.isfire && rc_data.launcher.isfire,
+                               FireMode::FOLLOW_CTRL};
+          }
+          return LauncherCMD{rc_data.launcher.isfire, FireMode::FOLLOW_CTRL};
+      }
+    };
+
+    const Mode mode_now = this->mode_.load(std::memory_order_relaxed);
+    if (mode_now == Mode::CMD_OP_CTRL)
     {
       Data out = rc_data;
+      out.launcher = resolve_launcher(false);
       this->gimbal_data_tp_.Publish(out.gimbal);
       this->chassis_data_tp_.Publish(out.chassis);
       this->fire_data_tp_.Publish(out.launcher);
@@ -409,8 +472,7 @@ class CMD
     {
       ChassisCMD out_chassis = ai_data.chassis_online ? ai_data.chassis : rc_data.chassis;
       GimbalCMD out_gimbal = ai_data.gimbal_online ? ai_data.gimbal : rc_data.gimbal;
-      LauncherCMD out_launcher;
-      out_launcher.isfire = (ai_data.launcher.isfire && rc_data.launcher.isfire);
+      LauncherCMD out_launcher = resolve_launcher(true);
 
       ChassisCMD chassis = out_chassis;
       GimbalCMD gimbal = out_gimbal;
@@ -418,6 +480,16 @@ class CMD
       this->gimbal_data_tp_.Publish(gimbal);
       this->chassis_data_tp_.Publish(chassis);
       this->fire_data_tp_.Publish(launcher);
+    }
+
+    // 所有三路 Topic 发布完成后再持锁派发边沿事件，保证先数据后事件且严格保序
+    if (trigger_lost)
+    {
+      this->cmd_event_.Active(CMD_EVENT_LOST_CTRL);
+    }
+    else if (trigger_start)
+    {
+      this->cmd_event_.Active(CMD_EVENT_START_CTRL);
     }
   }
 };
