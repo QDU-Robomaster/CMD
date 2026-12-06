@@ -226,11 +226,6 @@ class CMD
     LibXR::Mutex::LockGuard lock(this->mutex_);
     this->rc_input_data_[source_index] = rc_data;
 
-    if (rc_data.chassis_online && this->IsRCInputActive(rc_data))
-    {
-      this->active_rc_input_ = source;
-    }
-
     this->ProcessAndPublish();
   }
 
@@ -334,24 +329,8 @@ class CMD
   LibXR::Topic chassis_data_tp_;  ///< 底盘命令 Topic Chassis command Topic
   LibXR::Topic gimbal_data_tp_;   ///< 云台命令 Topic Gimbal command Topic
   LibXR::Topic fire_data_tp_;     ///< 发射命令 Topic Launcher command Topic
-  RCInputSource active_rc_input_ =
-      RCInputSource::RC_INPUT_DR16;  ///< 当前活动遥控输入源 Active RC input source
 
   static bool IsRCInputOnline(const Data& rc_data) { return rc_data.chassis_online; }
-
-  static bool IsRCInputActive(const Data& rc_data)
-  {
-    constexpr float RC_ACTIVITY_EPS = 0.05f;
-
-    return std::fabs(rc_data.chassis.x) > RC_ACTIVITY_EPS ||
-           std::fabs(rc_data.chassis.y) > RC_ACTIVITY_EPS ||
-           std::fabs(rc_data.chassis.z) > RC_ACTIVITY_EPS ||
-           std::fabs(rc_data.gimbal.yaw) > RC_ACTIVITY_EPS ||
-           std::fabs(rc_data.gimbal.pit) > RC_ACTIVITY_EPS ||
-           std::fabs(rc_data.gimbal.rol) > RC_ACTIVITY_EPS ||
-           (rc_data.chassis.self_define != ChasStat::NONE) || rc_data.launcher.isfire ||
-           (rc_data.launcher.fire_mode != FireMode::DEFAULT);
-  }
 
   static Data MakeOfflineRCData()
   {
@@ -362,24 +341,19 @@ class CMD
     return rc_data;
   }
 
-  Data SelectRCData()
+  Data SelectRCData() const
   {
-    const auto active_index = static_cast<size_t>(this->active_rc_input_);
-    if (active_index < static_cast<size_t>(RCInputSource::RC_INPUT_NUM) &&
-        this->IsRCInputOnline(this->rc_input_data_[active_index]))
+    // 固定主备优先级：DR16 在线时始终优先，DR16 离线时自动由 VT13 接管
+    const auto dr16_index = static_cast<size_t>(RCInputSource::RC_INPUT_DR16);
+    if (IsRCInputOnline(this->rc_input_data_[dr16_index]))
     {
-      return this->rc_input_data_[active_index];
+      return this->rc_input_data_[dr16_index];
     }
 
-    const RCInputSource fallback =
-        (this->active_rc_input_ == RCInputSource::RC_INPUT_DR16)
-            ? RCInputSource::RC_INPUT_VT13
-            : RCInputSource::RC_INPUT_DR16;
-    const auto fallback_index = static_cast<size_t>(fallback);
-    if (this->IsRCInputOnline(this->rc_input_data_[fallback_index]))
+    const auto vt13_index = static_cast<size_t>(RCInputSource::RC_INPUT_VT13);
+    if (IsRCInputOnline(this->rc_input_data_[vt13_index]))
     {
-      this->active_rc_input_ = fallback;
-      return this->rc_input_data_[fallback_index];
+      return this->rc_input_data_[vt13_index];
     }
 
     return MakeOfflineRCData();
