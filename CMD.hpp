@@ -27,7 +27,8 @@ depends: []
  *       订阅这些事件或同步订阅命令 Topic 的回调禁止直接或间接同步重入
  *       FeedRC()/FeedAI()（也禁止阻塞等待依赖 Feed 的任务），且须遵守
  *       “输入桥接锁 -> CMD 互斥锁 -> 业务模块锁”单向加锁顺序，执行耗时应有界。
- *       SetCtrlMode() 仅写入原子模式变量，可在事件回调或外部线程安全调用。
+ *       SetCtrlMode() 与 SetFireMode()
+ * 仅写入原子枚举变量，可在事件回调或外部线程安全调用。
  */
 class CMD
 {
@@ -65,17 +66,17 @@ class CMD
   };
 
   /**
-   * @brief 发射指令来源模式。
-   *        Launcher command source mode selected by the RC thumbwheel.
+   * @brief 发射指令来源模式（可作为 cmd_event_ 事件 ID 由 EventBinder 绑定）。
+   *        Launcher command source mode (also valid cmd_event_ IDs for EventBinder).
    */
   enum class FireMode : uint8_t
   {
-    DEFAULT = 0,  ///< 跟随控制模式（OP 听遥控，AUTO 听 AI && RC）
-                  ///< Follow control mode (OP uses RC, AUTO requires AI && RC)
-    MANUAL = 1,   ///< 仅听遥控（无视 OP/AUTO 与上位机，仍受遥控在线门控）
-                  ///< Follow RC only regardless of OP/AUTO or host fire_notify
-    AI = 2,       ///< 仅听上位机（无视 OP/AUTO，仍受遥控在线门控）
-                  ///< Follow host AI only regardless of OP/AUTO
+    DEFAULT = 0x10U,  ///< 跟随控制模式（OP 听遥控，AUTO 听 AI && RC）
+                      ///< Follow control mode (OP uses RC, AUTO requires AI && RC)
+    MANUAL = 0x11U,   ///< 强制手动开火（无视 OP/AUTO 与上位机，仍受遥控在线门控）
+                      ///< Force manual fire regardless of OP/AUTO or host AI
+    AI = 0x12U,       ///< 听从上位机开火（无视 OP/AUTO，仍受遥控在线门控）
+                      ///< Follow host AI regardless of OP/AUTO
   };
 
   /**
@@ -160,6 +161,18 @@ class CMD
    *         Current control mode.
    */
   Mode GetCtrlMode() const { return this->mode_.load(std::memory_order_acquire); }
+
+  /**
+   * @brief 获取当前发射来源模式。
+   *        Get the current launcher fire-source mode.
+   *
+   * @return 当前发射来源模式。
+   *         Current launcher fire-source mode.
+   */
+  FireMode GetFireMode() const
+  {
+    return this->fire_mode_.load(std::memory_order_acquire);
+  }
 
   /**
    * @brief 获取 AI 数据的云台在线状态。
@@ -281,6 +294,19 @@ class CMD
     // 注册控制模式事件处理回调
     this->cmd_event_.Register(static_cast<uint32_t>(Mode::CMD_OP_CTRL), callback);
     this->cmd_event_.Register(static_cast<uint32_t>(Mode::CMD_AUTO_CTRL), callback);
+
+    auto fire_mode_callback = LibXR::Callback<uint32_t>::Create(
+        [](bool in_isr, CMD* cmd, uint32_t event_id)
+        {
+          UNUSED(in_isr);
+          cmd->SetFireMode(static_cast<FireMode>(event_id));
+        },
+        this);
+    this->cmd_event_.Register(static_cast<uint32_t>(FireMode::DEFAULT),
+                              fire_mode_callback);
+    this->cmd_event_.Register(static_cast<uint32_t>(FireMode::MANUAL),
+                              fire_mode_callback);
+    this->cmd_event_.Register(static_cast<uint32_t>(FireMode::AI), fire_mode_callback);
   }
 
   /**
@@ -291,6 +317,18 @@ class CMD
    *             Control mode.
    */
   void SetCtrlMode(Mode mode) { this->mode_.store(mode, std::memory_order_release); }
+
+  /**
+   * @brief 设置发射来源模式。
+   *        Set the launcher fire-source mode.
+   *
+   * @param fire_mode 发射来源模式。
+   *                  Launcher fire-source mode.
+   */
+  void SetFireMode(FireMode fire_mode)
+  {
+    this->fire_mode_.store(fire_mode, std::memory_order_release);
+  }
 
   /**
    * @brief 处理控制模式事件，把事件 ID 作为控制模式。
@@ -319,6 +357,8 @@ class CMD
  private:
   std::atomic<bool> online_{false};  ///< 遥控器在线状态 Remote-controller online state
   std::atomic<Mode> mode_;           ///< 当前控制模式 Current control mode
+  std::atomic<FireMode> fire_mode_{
+      FireMode::DEFAULT};  ///< 当前发射来源模式 Current fire-source mode
   std::atomic<bool> ai_gimbal_online_{false};  ///< AI 云台在线缓存 AI gimbal online
   LibXR::Mutex mutex_;      ///< 并发输入/发布互斥锁 Serialization mutex
   LibXR::Event cmd_event_;  ///< CMD 事件 CMD event
@@ -360,13 +400,12 @@ class CMD
   }
 
   static LauncherCMD ResolveLauncher(const Data& rc_data, const Data& ai_data,
-                                     bool auto_ctrl, bool is_online)
+                                     bool auto_ctrl, bool is_online, FireMode fire_mode)
   {
-    const FireMode fire_mode = rc_data.launcher.fire_mode;
     switch (fire_mode)
     {
       case FireMode::MANUAL:
-        return LauncherCMD{is_online && rc_data.launcher.isfire, FireMode::MANUAL};
+        return LauncherCMD{is_online, FireMode::MANUAL};
       case FireMode::AI:
         return LauncherCMD{is_online && ai_data.launcher.isfire, FireMode::AI};
       case FireMode::DEFAULT:
@@ -392,6 +431,7 @@ class CMD
     {
       is_online = false;
       this->online_.store(false, std::memory_order_release);
+      this->fire_mode_.store(FireMode::DEFAULT, std::memory_order_release);
       trigger_lost = true;
     }
     else if (rc_data.chassis_online && !is_online)
@@ -404,11 +444,14 @@ class CMD
     // 2. 按控制模式与 FireMode 对三路通道独立仲裁
     const bool auto_ctrl =
         (this->mode_.load(std::memory_order_relaxed) == Mode::CMD_AUTO_CTRL);
+    const FireMode fire_mode =
+        is_online ? this->fire_mode_.load(std::memory_order_relaxed) : FireMode::DEFAULT;
     ChassisCMD chassis =
         (auto_ctrl && ai_data.chassis_online) ? ai_data.chassis : rc_data.chassis;
     GimbalCMD gimbal =
         (auto_ctrl && ai_data.gimbal_online) ? ai_data.gimbal : rc_data.gimbal;
-    LauncherCMD launcher = ResolveLauncher(rc_data, ai_data, auto_ctrl, is_online);
+    LauncherCMD launcher =
+        ResolveLauncher(rc_data, ai_data, auto_ctrl, is_online, fire_mode);
 
     // 3. 三路 Topic 发布完成后再持锁派发边沿事件，保证先数据后事件且严格保序
     this->gimbal_data_tp_.Publish(gimbal);
