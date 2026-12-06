@@ -237,7 +237,13 @@ class CMD
     }
 
     LibXR::Mutex::LockGuard lock(this->mutex_);
+    const bool was_online = IsRCInputOnline(this->rc_input_data_[source_index]);
     this->rc_input_data_[source_index] = rc_data;
+    if ((source == RCInputSource::RC_INPUT_DR16) && was_online &&
+        !IsRCInputOnline(rc_data))
+    {
+      this->fire_mode_.store(FireMode::DEFAULT, std::memory_order_release);
+    }
 
     this->ProcessAndPublish();
   }
