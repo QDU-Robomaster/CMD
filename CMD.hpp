@@ -120,6 +120,20 @@ class CMD
   } GimbalCMD;
 
   /**
+   * @brief 机械臂命令。
+   *        Arm command.
+   */
+  typedef struct
+  {
+    float x;  ///< 机械臂X轴方向控制量 Arm control value along the X axis
+    float y;  ///< 机械臂Y轴方向控制量 Arm control value along the Y axis
+    float z;  ///< 机械臂Z轴方向控制量 Arm control value along the Z axis
+    float tool; ///< 机械臂末端执行器控制量 Arm end-effector control value
+    std::array<float, 6> joint; ///< 机械臂关节角度控制量 Arm joint angle control values
+    std::array<float, 6> joint_dot; ///< 机械臂关节角速度控制量 Arm joint angular velocity control values
+  } ArmCMD;
+
+  /**
    * @brief 发射命令。
    *        Launcher command.
    */
@@ -138,8 +152,10 @@ class CMD
     GimbalCMD gimbal;           ///< 云台命令 Gimbal command
     ChassisCMD chassis;         ///< 底盘命令 Chassis command
     LauncherCMD launcher;       ///< 发射命令 Launcher command
+    ArmCMD arm;                 ///< 机械臂命令 Arm command
     bool chassis_online;        ///< 底盘命令有效 Chassis command valid (online)
     bool gimbal_online;         ///< 云台命令有效 Gimbal command valid (online)
+    bool arm_online;            ///< 机械臂命令有效 Arm command valid (online)
     ControlSource ctrl_source;  ///< 控制源 Control source
   } Data;
 
@@ -280,14 +296,16 @@ class CMD
   CMD(Mode mode = CMD::Mode::CMD_OP_CTRL,
       const char* chassis_cmd_topic_name = "chassis_cmd",
       const char* gimbal_cmd_topic_name = "gimbal_cmd",
-      const char* launcher_cmd_topic_name = "launcher_cmd")
+      const char* launcher_cmd_topic_name = "launcher_cmd",
+      const char* arm_cmd_topic_name = "arm_cmd")
       : mode_(mode),
         chassis_data_tp_(
             LibXR::Topic::CreateTopic<ChassisCMD>(chassis_cmd_topic_name, nullptr, true)),
         gimbal_data_tp_(
             LibXR::Topic::CreateTopic<GimbalCMD>(gimbal_cmd_topic_name, nullptr, true)),
         fire_data_tp_(LibXR::Topic::CreateTopic<LauncherCMD>(launcher_cmd_topic_name,
-                                                             nullptr, true))
+                                                             nullptr, true)),
+        arm_data_tp_(LibXR::Topic::CreateTopic<ArmCMD>(arm_cmd_topic_name, nullptr, true))
   {
     // 创建事件回调函数
     auto callback = LibXR::Callback<uint32_t>::Create(
@@ -375,7 +393,7 @@ class CMD
   LibXR::Topic chassis_data_tp_;  ///< 底盘命令 Topic Chassis command Topic
   LibXR::Topic gimbal_data_tp_;   ///< 云台命令 Topic Gimbal command Topic
   LibXR::Topic fire_data_tp_;     ///< 发射命令 Topic Launcher command Topic
-
+  LibXR::Topic arm_data_tp_;      ///< 机械臂命令 Topic Arm command Topic
   static bool IsRCInputOnline(const Data& rc_data) { return rc_data.chassis_online; }
 
   static Data MakeOfflineRCData()
@@ -383,6 +401,7 @@ class CMD
     Data rc_data{};
     rc_data.chassis_online = false;
     rc_data.gimbal_online = false;
+    rc_data.arm_online = false;
     rc_data.ctrl_source = ControlSource::CTRL_SOURCE_RC;
     return rc_data;
   }
@@ -456,13 +475,15 @@ class CMD
         (auto_ctrl && ai_data.chassis_online) ? ai_data.chassis : rc_data.chassis;
     GimbalCMD gimbal =
         (auto_ctrl && ai_data.gimbal_online) ? ai_data.gimbal : rc_data.gimbal;
+    ArmCMD arm = (auto_ctrl && ai_data.arm_online) ? ai_data.arm : rc_data.arm;
     LauncherCMD launcher =
         ResolveLauncher(rc_data, ai_data, auto_ctrl, is_online, fire_mode);
 
-    // 3. 三路 Topic 发布完成后再持锁派发边沿事件，保证先数据后事件且严格保序
+    // 3. 四路 Topic 发布完成后再持锁派发边沿事件，保证先数据后事件且严格保序
     this->gimbal_data_tp_.Publish(gimbal);
     this->chassis_data_tp_.Publish(chassis);
     this->fire_data_tp_.Publish(launcher);
+    this->arm_data_tp_.Publish(arm);
 
     if (trigger_lost)
     {
